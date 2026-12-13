@@ -19,23 +19,17 @@ The mathematics is documented in ``docs/tex/strict_path_extensions.tex``.
 from __future__ import annotations
 
 import json
-import warnings as warnings_module
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import HistGradientBoostingRegressor
-from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import Ridge
 from sklearn.metrics.pairwise import cosine_similarity
 
 from perturb_lm.engineering.artifacts import git_metadata
 from perturb_lm.fastpath import api as fastpath
-from perturb_lm.modeling.bayesian_projection import (
-    DEFAULT_LAMBDA_GRID,
-    ConjugateNIWProjection,
-)
+from perturb_lm.modeling.bayesian_projection import DEFAULT_LAMBDA_GRID
 from perturb_lm.modeling.phase3c import (
     ALLOWED_IDENTIFIER_STRIPPED_QUERY_FIELDS,
     PHASE3C_QUERY_CONDITION_VERSION,
@@ -54,9 +48,14 @@ from perturb_lm.modeling.phase3c import (
     validate_identifier_stripped_text,
     write_phase3c_public_safe_summary,
 )
+from perturb_lm.modeling.phase3c_tuning import (
+    BRIDGE_MODES,
+    DEFAULT_TUNING_GRIDS,
+    fit_predict,
+    tune_bridge,
+)
 from perturb_lm.modeling.preprocessing import MorphologyPreprocessor, _validate_ignored_output_path
 from perturb_lm.modeling.text_encoder import TextEncoder, validate_embedding_matrix
-from perturb_lm.sklearn_api.estimators import AlignmentEstimator
 
 HISTORICAL_METHODS = (
     "random",
@@ -185,6 +184,11 @@ def run_phase3c_extended_alignment(
     bootstrap_backend: str = "auto",
     bootstrap_unit: str = "query",
     n_threads: int | None = None,
+    tune: bool = False,
+    tuning_folds: int = 3,
+    tuning_grids: dict[str, dict[str, list[Any]]] | None = None,
+    gene_gain: float = 0.5,
+    ndcg_k: int = 10,
 ) -> dict[str, Any]:
     """Run the frozen strict comparison plus the extension modes.
 
@@ -196,6 +200,11 @@ def run_phase3c_extended_alignment(
     (tested equal to the frozen one) or ``"frozen"`` for the frozen scorer itself.
     ``bootstrap_unit`` is ``"query"`` (the frozen estimand) or
     ``"treatment_cluster"`` (resample whole treatments).
+
+    ``tune=True`` runs nested grouped K-fold tuning inside the training partition,
+    grouped like the outer split (see ``phase3c_tuning``). Graded relevance gives
+    the target treatment gain 1 and other treatments of the same gene
+    ``gene_gain``; graded metrics are reported next to the exact-treatment ones.
     """
 
     if scoring_backend not in {"frozen", *fastpath.BACKENDS}:
@@ -286,6 +295,45 @@ def run_phase3c_extended_alignment(
     }
     # --- End of the frozen sequence ---
 
+    split_column = {
+        "held_out_plate": "plate",
+        "held_out_well": "well",
+        "held_out_treatment": label_column,
+        "held_out_batch": "batch",
+        "held_out_gene": gene_column,
+    }[split_type]
+    inner_groups = (
+        train[split_column].map(lambda v: str(v).strip().casefold() if _is_nonempty(v) else "")
+        if split_column in train
+        else pd.Series(["all"] * len(train))
+    )
+    tuning_context = {
+        "train_plates": train["plate"].astype(str).to_numpy(),
+        "train_wells": train["well"].astype(str).to_numpy(),
+        "inner_groups": inner_groups.astype(str).to_numpy(),
+        "retrieval_filter": retrieval_filter,
+        "folds": tuning_folds,
+        "backend": "numpy" if scoring_backend == "frozen" else scoring_backend,
+        "n_threads": n_threads,
+    }
+    bridge_params = {
+        "niw": {"lambda_grid": tuple(niw_lambda_grid), "hyperprior": niw_hyperprior},
+        "pls": {"n_components": pls_components},
+        "cca": {"n_components": cca_components},
+        "contrastive": {
+            "epochs": contrastive_epochs,
+            "hidden_dim": contrastive_hidden_dim,
+            "learning_rate": contrastive_learning_rate,
+            "temperature": contrastive_temperature,
+        },
+        "gbm": {
+            "components": gbm_components,
+            "max_iter": gbm_max_iter,
+            "learning_rate": gbm_learning_rate,
+            "max_leaf_nodes": gbm_max_leaf_nodes,
+            "l2_regularization": gbm_l2_regularization,
+        },
+    }
     extra_scores, unavailable, fit_metadata, method_warnings = _extension_scores(
         methods,
         train_x=train_x,
@@ -297,25 +345,15 @@ def run_phase3c_extended_alignment(
         query_labels=test_queries["target_label"].astype(str).to_numpy(),
         query_texts=test_queries["query_text"].astype(str).to_numpy(),
         seed=seed,
-        pls_components=pls_components,
-        cca_components=cca_components,
-        contrastive_epochs=contrastive_epochs,
-        contrastive_hidden_dim=contrastive_hidden_dim,
-        contrastive_learning_rate=contrastive_learning_rate,
-        contrastive_temperature=contrastive_temperature,
-        niw_lambda_grid=niw_lambda_grid,
-        niw_hyperprior=niw_hyperprior,
-        gbm_settings={
-            "components": gbm_components,
-            "max_iter": gbm_max_iter,
-            "learning_rate": gbm_learning_rate,
-            "max_leaf_nodes": gbm_max_leaf_nodes,
-            "l2_regularization": gbm_l2_regularization,
-        },
+        bridge_params=bridge_params,
+        tune=tune,
+        tuning_grids=tuning_grids,
+        tuning_context=tuning_context,
     )
     modes = {mode: value for mode, value in historical.items() if mode in methods}
     modes.update({mode: (scores, test_labels) for mode, scores in extra_scores.items()})
 
+    label_to_gene = _treatment_gene_map(split.frame, label_column, gene_column)
     frames = []
     for mode, (scores, labels) in modes.items():
         score_kwargs = dict(
@@ -336,6 +374,20 @@ def run_phase3c_extended_alignment(
                 n_threads=n_threads,
                 **score_kwargs,
             )
+        graded = fastpath.graded_profile_metrics(
+            test_queries,
+            test,
+            scores,
+            candidate_labels=labels,
+            label_to_gene=label_to_gene,
+            retrieval_filter=retrieval_filter,
+            gene_gain=gene_gain,
+            ndcg_k=ndcg_k,
+            top_k=top_k,
+            backend="numpy" if scoring_backend == "frozen" else scoring_backend,
+            n_threads=n_threads,
+        )
+        frame = pd.concat([frame.reset_index(drop=True), graded], axis=1)
         frames.append(_mask_unavailable_queries(frame, unavailable.get(mode)))
     per_query = pd.concat(frames, ignore_index=True)
     query_treatment = dict(
@@ -344,6 +396,7 @@ def run_phase3c_extended_alignment(
     summary = summarize_extended_per_query(
         per_query,
         top_k=top_k,
+        ndcg_k=ndcg_k,
         bootstrap_samples=bootstrap_samples,
         backend=bootstrap_backend,
         bootstrap_unit=bootstrap_unit,
@@ -383,6 +436,12 @@ def run_phase3c_extended_alignment(
             for count, frequency in positive_counts.value_counts().sort_index().items()
         },
         "max_positive_count": int(positive_counts.max()) if len(positive_counts) else 0,
+        "graded_relevance": {"same_treatment_gain": 1.0, "same_gene_gain": float(gene_gain)},
+        "graded_evaluable_query_count": int((reference["n_relevant_treatments"] > 0).sum()),
+        "graded_query_coverage": (
+            float((reference["n_relevant_treatments"] > 0).mean()) if query_count else 0.0
+        ),
+        "tuning": {"enabled": bool(tune), "inner_folds": int(tuning_folds)},
         "per_query": per_query,
         "summary": summary,
         "methods": list(modes),
@@ -391,6 +450,7 @@ def run_phase3c_extended_alignment(
             for mode in modes
         },
         "alignment_fit_metadata": fit_metadata,
+        "query_treatment": query_treatment,
         "computation": {
             "scoring_backend": (
                 "frozen"
@@ -410,6 +470,7 @@ def summarize_extended_per_query(
     per_query: pd.DataFrame,
     *,
     top_k: list[int],
+    ndcg_k: int = 10,
     bootstrap_samples: int = DEFAULT_BOOTSTRAP_SAMPLES,
     backend: str = "auto",
     bootstrap_unit: str = "query",
@@ -428,7 +489,7 @@ def summarize_extended_per_query(
     if bootstrap_unit == "treatment_cluster" and query_treatment is None:
         raise ValueError("treatment_cluster bootstrap needs the query-to-treatment map.")
 
-    def interval(frame: pd.DataFrame, values: np.ndarray, *labels: str):
+    def interval(frame: pd.DataFrame, values: np.ndarray, *labels: str, p_value: bool = False):
         keep = np.isfinite(values)
         clusters = None
         if bootstrap_unit == "treatment_cluster":
@@ -440,6 +501,7 @@ def summarize_extended_per_query(
             backend=backend,
             clusters=clusters,
             n_threads=n_threads,
+            return_p_value=p_value,
         )
 
     metric_columns = [
@@ -450,13 +512,27 @@ def summarize_extended_per_query(
         "same_well_at_1",
         "same_batch_at_1",
         "same_treatment_at_1",
+        f"ndcg_at_{ndcg_k}",
+        "ndcg",
+        *[f"gene_hit_at_{k}" for k in top_k],
     ]
+
+    def evaluable_mask(frame: pd.DataFrame, metric: str, suffix: str = "") -> pd.Series:
+        column = (
+            "n_relevant_treatments"
+            if metric.startswith(fastpath.GRADED_METRIC_PREFIXES)
+            else "n_positives"
+        )
+        if f"{column}{suffix}" not in frame:
+            return pd.Series(False, index=frame.index)
+        return frame[f"{column}{suffix}"] > 0
+
     rows: list[dict[str, object]] = []
     for mode, group in per_query.groupby("mode", sort=False):
-        evaluable = group[group["n_positives"] > 0]
         for metric in metric_columns:
             if metric not in group:
                 continue
+            evaluable = group[evaluable_mask(group, metric)]
             values = evaluable[metric].to_numpy(dtype=float)
             finite = values[np.isfinite(values)]
             estimate, ci_low, ci_high = interval(evaluable, values, mode, "point", metric)
@@ -481,19 +557,19 @@ def summarize_extended_per_query(
             if mode == reference_mode:
                 continue
             merged = group.merge(reference, on="query_id", suffixes=("", "_reference"))
-            evaluable = merged[
-                (merged["n_positives"] > 0) & (merged["n_positives_reference"] > 0)
-            ]
             for metric in metric_columns:
                 ref_metric = f"{metric}_reference"
-                if metric not in evaluable or ref_metric not in evaluable:
+                if metric not in merged or ref_metric not in merged:
                     continue
+                evaluable = merged[
+                    evaluable_mask(merged, metric) & evaluable_mask(merged, metric, "_reference")
+                ]
                 values = evaluable[metric].to_numpy(dtype=float) - evaluable[
                     ref_metric
                 ].to_numpy(dtype=float)
                 finite = values[np.isfinite(values)]
-                estimate, ci_low, ci_high = interval(
-                    evaluable, values, mode, reference_mode, metric
+                estimate, ci_low, ci_high, p_value = interval(
+                    evaluable, values, mode, reference_mode, metric, p_value=True
                 )
                 rows.append(
                     {
@@ -506,9 +582,35 @@ def summarize_extended_per_query(
                         "estimate": estimate,
                         "ci95_low": ci_low,
                         "ci95_high": ci_high,
+                        "p_value_bootstrap": p_value,
                     }
                 )
-    return pd.DataFrame(rows)
+    summary = pd.DataFrame(rows)
+    if "p_value_bootstrap" in summary:
+        summary["p_value_holm"] = np.nan
+        paired = summary["comparison"] != "point_estimate"
+        for _, family in summary[paired].groupby(["comparison", "metric"]):
+            summary.loc[family.index, "p_value_holm"] = holm_adjust(
+                family["p_value_bootstrap"].to_numpy(dtype=float)
+            )
+    return summary
+
+
+def holm_adjust(p_values: np.ndarray) -> np.ndarray:
+    """Holm step-down adjusted p-values; NaN entries are ignored and kept NaN."""
+
+    p_values = np.asarray(p_values, dtype=float)
+    adjusted = np.full_like(p_values, np.nan)
+    finite = np.flatnonzero(np.isfinite(p_values))
+    if len(finite) == 0:
+        return adjusted
+    order = finite[np.argsort(p_values[finite], kind="mergesort")]
+    m = len(order)
+    running = 0.0
+    for rank, index in enumerate(order):
+        running = max(running, min(1.0, (m - rank) * p_values[index]))
+        adjusted[index] = running
+    return adjusted
 
 
 def write_phase3c_extended_summary(result: dict[str, Any], out: Path | str) -> None:
@@ -546,17 +648,14 @@ def _extension_scores(
     query_labels: np.ndarray,
     query_texts: np.ndarray,
     seed: int,
-    pls_components: int,
-    cca_components: int,
-    contrastive_epochs: int,
-    contrastive_hidden_dim: int,
-    contrastive_learning_rate: float,
-    contrastive_temperature: float,
-    niw_lambda_grid: tuple[float, ...],
-    niw_hyperprior: str,
-    gbm_settings: dict[str, Any] | None = None,
+    bridge_params: dict[str, dict[str, Any]],
+    tune: bool = False,
+    tuning_grids: dict[str, dict[str, list[Any]]] | None = None,
+    tuning_context: dict[str, Any] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, Any], list[str]]:
-    """Score centroid references and extra alignment methods using training rows only."""
+    """Score centroid references and the bridges using training rows only."""
+
+    tuning_grids = tuning_grids if tuning_grids is not None else DEFAULT_TUNING_GRIDS
 
     scores: dict[str, np.ndarray] = {}
     unavailable: dict[str, np.ndarray] = {}
@@ -585,133 +684,38 @@ def _extension_scores(
         unavailable[mode] = missing
         metadata[mode] = {"lookup_key": key_name, "query_availability": float(1 - missing.mean())}
 
-    if "frozen_text_embeddings_bayesian_niw_projection" in methods:
-        niw = ConjugateNIWProjection(lambda_grid=tuple(niw_lambda_grid), hyperprior=niw_hyperprior)
-        niw.fit(train_x, train_y)
-        scores["frozen_text_embeddings_bayesian_niw_projection"] = cosine_similarity(
-            niw.predict(test_x), test_y
-        )
-        metadata["frozen_text_embeddings_bayesian_niw_projection"] = niw.fit_metadata_
-        warnings.extend(niw.fit_metadata_["warnings"])
-
-    rank_bound = int(min(train_x.shape[0] - 1, train_x.shape[1], train_y.shape[1]))
-    for mode, method, requested in (
-        ("frozen_text_embeddings_pls_projection", "pls", pls_components),
-        ("frozen_text_embeddings_cca_projection", "cca", cca_components),
-    ):
+    for mode, method in BRIDGE_MODES.items():
         if mode not in methods:
             continue
-        n_components = max(1, min(int(requested), rank_bound))
-        if n_components != requested:
-            warnings.append(
-                f"{mode}: n_components reduced from {requested} to {n_components} "
-                "to respect training-matrix rank bounds."
+        params = dict(bridge_params.get(method, {}))
+        tuning_record = None
+        if tune and method in tuning_grids and tuning_context is not None:
+            best, table = tune_bridge(
+                method,
+                tuning_grids[method],
+                train_x=train_x,
+                train_y=train_y,
+                train_labels=train_labels,
+                seed=seed,
+                **tuning_context,
             )
-        estimator = AlignmentEstimator(method=method, n_components=n_components, random_state=seed)
-        with warnings_module.catch_warnings(record=True) as caught:
-            warnings_module.simplefilter("always", ConvergenceWarning)
-            estimator.fit(train_x, train_y)
-        if any(issubclass(item.category, ConvergenceWarning) for item in caught):
-            warnings.append(
-                f"{mode}: the iterative {method.upper()} solver hit its iteration limit; "
-                "treat this mode's result as provisional."
-            )
-        scores[mode] = cosine_similarity(estimator.predict(test_x), test_y)
-        metadata[mode] = {**estimator.state_metadata_, "n_components": n_components}
-
-    if "frozen_text_embeddings_contrastive_projection" in methods:
-        estimator = AlignmentEstimator(
-            method="contrastive_projection",
-            random_state=seed,
-            epochs=contrastive_epochs,
-            hidden_dim=contrastive_hidden_dim,
-            learning_rate=contrastive_learning_rate,
-            temperature=contrastive_temperature,
+            if best:
+                params.update(best)
+            else:
+                warnings.append(f"{mode}: tuning found no evaluable inner fold; defaults kept.")
+            tuning_record = {
+                "selected": best,
+                "grid": table.to_dict(orient="records"),
+            }
+        predictions, fit_meta, fit_warnings = fit_predict(
+            method, params, train_x, train_y, test_x, train_labels=train_labels, seed=seed
         )
-        estimator.fit(train_x, train_y, group_ids=train_labels)
-        scores["frozen_text_embeddings_contrastive_projection"] = cosine_similarity(
-            estimator.predict(test_x), test_y
-        )
-        neural_state = estimator.state_metadata_.get("neural_state") or {}
-        metadata["frozen_text_embeddings_contrastive_projection"] = {
-            "method": "contrastive_projection",
-            "positives": "training profiles sharing a treatment label",
-            "epochs": contrastive_epochs,
-            "hidden_dim": contrastive_hidden_dim,
-            "learning_rate": contrastive_learning_rate,
-            "temperature": contrastive_temperature,
-            "final_loss": neural_state.get("final_loss"),
-        }
-    if "frozen_text_embeddings_gradient_boosting_projection" in methods:
-        predictions, gbm_metadata = gradient_boosting_projection(
-            train_x, train_y, test_x, random_state=seed, **(gbm_settings or {})
-        )
-        scores["frozen_text_embeddings_gradient_boosting_projection"] = cosine_similarity(
-            predictions, test_y
-        )
-        metadata["frozen_text_embeddings_gradient_boosting_projection"] = gbm_metadata
+        scores[mode] = cosine_similarity(predictions, test_y)
+        metadata[mode] = {**fit_meta, "params": _json_safe(params)}
+        if tuning_record is not None:
+            metadata[mode]["tuning"] = _json_safe(tuning_record)
+        warnings.extend(f"{mode}: {w}" for w in fit_warnings)
     return scores, unavailable, metadata, warnings
-
-
-def gradient_boosting_projection(
-    train_x: np.ndarray,
-    train_y: np.ndarray,
-    test_x: np.ndarray,
-    *,
-    components: int = 32,
-    max_iter: int = 200,
-    learning_rate: float = 0.05,
-    max_leaf_nodes: int = 15,
-    l2_regularization: float = 1.0,
-    random_state: int = 0,
-) -> tuple[np.ndarray, dict[str, Any]]:
-    """Reduced-rank gradient boosting from text embeddings to morphology.
-
-    1. Principal components of training morphology: Y_c = U S V', keep r columns of V.
-    2. One histogram gradient-boosted regressor per component score Y_c v_r.
-    3. Predictions mapped back: Y_hat = T_hat V_r' + training mean.
-
-    Early stopping is off: its random internal validation split would place
-    replicate profiles of one treatment on both sides, which is the leakage the
-    benchmark is designed to exclude.
-    """
-
-    train_x = np.asarray(train_x, dtype=float)
-    train_y = np.asarray(train_y, dtype=float)
-    y_mean = train_y.mean(axis=0)
-    centered = train_y - y_mean
-    _, singular_values, right_vectors = np.linalg.svd(centered, full_matrices=False)
-    rank = int(min(components, right_vectors.shape[0], train_y.shape[1]))
-    loadings = right_vectors[:rank].T  # m x r
-    component_scores = centered @ loadings  # n x r
-    predicted_scores = np.zeros((len(test_x), rank))
-    iterations = []
-    for column in range(rank):
-        model = HistGradientBoostingRegressor(
-            loss="squared_error",
-            max_iter=max_iter,
-            learning_rate=learning_rate,
-            max_leaf_nodes=max_leaf_nodes,
-            l2_regularization=l2_regularization,
-            early_stopping=False,
-            random_state=random_state + column,
-        )
-        model.fit(train_x, component_scores[:, column])
-        predicted_scores[:, column] = model.predict(test_x)
-        iterations.append(int(model.n_iter_))
-    variance = singular_values**2
-    explained = float(variance[:rank].sum() / variance.sum()) if variance.sum() > 0 else 0.0
-    return predicted_scores @ loadings.T + y_mean, {
-        "method": "reduced_rank_histogram_gradient_boosting",
-        "components": rank,
-        "train_morphology_variance_explained": explained,
-        "max_iter": max_iter,
-        "iterations_per_component": sorted(set(iterations)),
-        "learning_rate": learning_rate,
-        "max_leaf_nodes": max_leaf_nodes,
-        "l2_regularization": l2_regularization,
-        "early_stopping": False,
-    }
 
 
 def vectorized_bootstrap_mean(
@@ -784,7 +788,32 @@ def _mask_unavailable_queries(frame: pd.DataFrame, missing: np.ndarray | None) -
     metric_columns = [
         column
         for column in frame.columns
-        if column == "average_precision" or column.startswith(("hit_at_", "recall_at_", "same_"))
+        if column == "average_precision"
+        or column.startswith(("hit_at_", "recall_at_", "same_", "ndcg", "gene_hit_at_"))
     ]
     frame.loc[missing, metric_columns] = np.nan
     return frame
+
+
+def _treatment_gene_map(frame: pd.DataFrame, label_column: str, gene_column: str) -> dict[str, str]:
+    """Treatment label -> case-folded gene (first non-empty annotation)."""
+
+    if gene_column not in frame:
+        return {}
+    mapping: dict[str, str] = {}
+    for label, gene in zip(frame[label_column].astype(str), frame[gene_column], strict=True):
+        if label not in mapping and _is_nonempty(gene):
+            mapping[label] = str(gene).strip().casefold()
+    return mapping
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, float) and not np.isfinite(value):
+        return None
+    return value

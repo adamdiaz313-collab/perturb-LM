@@ -101,3 +101,68 @@ def cluster_bootstrap_means(
         index = rng.integers(0, n_clusters, size=(stop - start, n_clusters))
         means[start:stop] = sums[index].sum(axis=1) / counts[index].sum(axis=1)
     return means
+
+
+def graded_scores(
+    scores: np.ndarray,
+    cand_label: np.ndarray,
+    cand_plate: np.ndarray,
+    cand_well: np.ndarray,
+    q_label: np.ndarray,
+    q_plate: np.ndarray,
+    q_well: np.ndarray,
+    *,
+    filter_mode: int,
+    n_labels: int,
+    label_gene: np.ndarray,
+    gene_gain: float,
+    ndcg_k: int,
+) -> dict[str, np.ndarray]:
+    """Graded relevance: target treatment 1, same-gene treatment ``gene_gain``, else 0.
+
+    Ranking is by max-aggregated treatment score, descending, ties broken by
+    first appearance (the frozen scorer's stable order). Linear-gain nDCG.
+    """
+
+    n_queries = scores.shape[0]
+    out = {
+        "n_rel": np.zeros(n_queries, dtype=np.int32),
+        "ndcg_k": np.full(n_queries, np.nan),
+        "ndcg": np.full(n_queries, np.nan),
+        "first_rel": np.zeros(n_queries, dtype=np.int32),
+    }
+    for q in range(n_queries):
+        mask = np.ones(scores.shape[1], dtype=bool)
+        if filter_mode & 1:
+            mask &= cand_plate != q_plate[q]
+        if filter_mode & 2:
+            mask &= cand_well != q_well[q]
+        index = np.flatnonzero(mask)
+        if len(index) == 0:
+            continue
+        labels = cand_label[index]
+        best = np.full(n_labels, -np.inf)
+        np.maximum.at(best, labels, scores[q, index])
+        present, first_position = np.unique(labels, return_index=True)
+        order = np.lexsort((first_position, -best[present]))
+        ranked = present[order]
+        target = q_label[q]
+        target_gene = label_gene[target]
+        gains = np.where(
+            ranked == target,
+            1.0,
+            np.where((target_gene >= 0) & (label_gene[ranked] == target_gene), gene_gain, 0.0),
+        )
+        relevant = gains > 0
+        out["n_rel"][q] = int(relevant.sum())
+        if not relevant.any():
+            continue
+        discount = 1.0 / np.log2(np.arange(len(ranked)) + 2.0)
+        ideal = np.sort(gains[relevant])[::-1]
+        ideal_discount = discount[: len(ideal)]
+        out["ndcg"][q] = float(np.sum(gains * discount) / np.sum(ideal * ideal_discount))
+        out["ndcg_k"][q] = float(
+            np.sum((gains * discount)[:ndcg_k]) / np.sum((ideal * ideal_discount)[:ndcg_k])
+        )
+        out["first_rel"][q] = int(np.flatnonzero(relevant)[0]) + 1
+    return out

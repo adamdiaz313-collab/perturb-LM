@@ -22,7 +22,13 @@
 - PLS, CCA, contrastive, and reduced-rank gradient-boosted projections under the strict rules.
 - `held_out_gene` split.
 - 200,000-draw bootstrap by default, optional treatment-cluster resampling.
-- Optional C++ scoring and bootstrap kernels with NumPy twins (`cpp/`, `fastpath/`).
+- Optional C++ scoring, graded-relevance, and bootstrap kernels with NumPy twins (`cpp/`, `fastpath/`).
+- Nested grouped hyperparameter tuning (`modeling/phase3c_tuning.py`).
+- Graded relevance (same gene = 0.5) with nDCG and gene-hit@k, reported next to exact metrics.
+- Bootstrap p-values with Holm adjustment; multi-seed aggregation with Rubin's rules.
+- Biowulf-ready run matrix: config, preflight, embedding cache, resumable cells, Slurm script
+  (`modeling/phase3c_matrix.py`, `scripts/run_phase3c_extensions_matrix.py`,
+  `configs/extensions/`, `slurm/extensions/`).
 - No CPJUMP1 results yet. See [strict-path extensions](docs/STRICT_PATH_EXTENSIONS_2026-12.md),
   [follow-up proposals](docs/FOLLOW_UP_PROPOSALS_2026-12.md), and
   `docs/tex/strict_path_extensions.tex`.

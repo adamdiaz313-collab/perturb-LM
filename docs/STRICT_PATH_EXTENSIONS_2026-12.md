@@ -43,7 +43,26 @@ centroid modes are skipped under this split, which is expected.
   scorer to equal the frozen scorer exactly, ties included. Without a compiled
   library everything falls back to NumPy.
 
-## Running
+## Tuning, graded relevance, uncertainty
+
+- `--tune` (on in the run-matrix config): nested grouped K-fold tuning inside the
+  training partition, grouped like the outer split, optimizing inner retrieval mAP.
+  Test rows are never used; a test checks this.
+- Graded relevance: target treatment 1, other treatments of the same gene 0.5
+  (`--gene-gain`). Reports nDCG@10, nDCG, and gene-hit@k next to the exact metrics,
+  with its own coverage.
+- Paired comparisons carry bootstrap p-values and Holm-adjusted p-values per
+  (reference, metric) family. The run matrix combines seeds with Rubin's rules.
+
+## Real run on Biowulf
+
+See section "Step-by-step: a real run on Biowulf" in
+`docs/tex/strict_path_extensions.tex` (compiled PDF in the hand-off package).
+In short: stage data and model snapshots, run
+`scripts/run_phase3c_extensions_matrix.py preflight`, run the fake-encoder smoke
+config, then submit `slurm/extensions/run_extensions_matrix.sbatch`.
+
+## Running single cells
 
 ```bash
 # Optional: compile the C++ kernels (needs g++ or clang++ with C++17)

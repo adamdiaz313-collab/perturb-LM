@@ -10,13 +10,13 @@ from perturb_lm.modeling.phase3c import (
 from perturb_lm.modeling.phase3c_extensions import (
     EXTENDED_METHODS,
     HISTORICAL_METHODS,
-    gradient_boosting_projection,
     make_extended_split,
     run_phase3c_extended_alignment,
     train_centroid_scores,
     vectorized_bootstrap_mean,
     write_phase3c_extended_summary,
 )
+from perturb_lm.modeling.phase3c_tuning import gradient_boosting_projection
 
 
 def _point(summary, mode, metric="average_precision"):
@@ -247,3 +247,109 @@ def test_treatment_cluster_bootstrap_runs_and_is_recorded():
     point = result["summary"][result["summary"]["comparison"] == "point_estimate"]
     finite = point.dropna(subset=["estimate"])
     assert (finite["ci95_low"] <= finite["estimate"] + 1e-12).all()
+
+
+def test_group_folds_never_split_a_group():
+    from perturb_lm.modeling.phase3c_tuning import _group_folds
+
+    groups = np.repeat([f"plate{i}" for i in range(9)], 5)
+    folds = _group_folds(groups, folds=3, seed=0)
+    for group in set(groups):
+        assert len(set(folds[groups == group])) == 1
+    assert set(folds) == {0, 1, 2}
+
+
+def test_tuning_is_recorded_and_ignores_test_rows():
+    profiles, features = _eight_plate_profiles(seed=9)
+    grids = {"pls": {"n_components": [1, 4]}, "cca": {"n_components": [1, 2]}}
+    kwargs = dict(
+        encoder=LinearSyntheticTextEncoder(seed=9),
+        feature_columns=features,
+        seed=9,
+        bootstrap_samples=50,
+        retrieval_filter="exclude_same_plate_and_well",
+        methods=["frozen_text_embeddings_pls_projection", "frozen_text_embeddings_cca_projection"],
+        tune=True,
+        tuning_grids=grids,
+    )
+    result = run_phase3c_extended_alignment(profiles, **kwargs)
+    pls = result["alignment_fit_metadata"]["frozen_text_embeddings_pls_projection"]
+    assert pls["tuning"]["selected"]["n_components"] in {1, 4}
+    assert len(pls["tuning"]["grid"]) == 2
+    assert result["tuning"]["enabled"] is True
+
+    # Changing test-partition morphology must not change any tuning decision.
+    test_plates = set(
+        make_extended_split(profiles, split_type="held_out_plate", seed=9)
+        .frame.query("split == 'test'")["plate"]
+    )
+    shifted = profiles.copy()
+    rows = shifted["plate"].isin(test_plates)
+    shifted.loc[rows, features] = shifted.loc[rows, features].to_numpy() * -3.0 + 7.0
+    again = run_phase3c_extended_alignment(shifted, **kwargs)
+    for mode in ("frozen_text_embeddings_pls_projection", "frozen_text_embeddings_cca_projection"):
+        before = result["alignment_fit_metadata"][mode]["tuning"]
+        after = again["alignment_fit_metadata"][mode]["tuning"]
+        assert before == after
+
+
+def test_graded_metrics_are_reported_with_their_own_coverage():
+    profiles, features = _eight_plate_profiles(seed=10)
+    result = run_phase3c_extended_alignment(
+        profiles,
+        encoder=LinearSyntheticTextEncoder(seed=10),
+        feature_columns=features,
+        seed=10,
+        bootstrap_samples=50,
+        retrieval_filter="exclude_same_plate_and_well",
+        methods=["train_treatment_centroid_morphology"],
+        gene_gain=0.5,
+    )
+    per_query = result["per_query"]
+    for column in ("ndcg_at_10", "ndcg", "gene_hit_at_1", "n_relevant_treatments"):
+        assert column in per_query
+    assert result["graded_query_coverage"] >= result["query_coverage"]
+    summary = result["summary"]
+    point = summary["comparison"] == "point_estimate"
+    ndcg = summary[(summary["metric"] == "ndcg_at_10") & point]
+    assert ndcg["n_evaluable_queries"].min() >= result["evaluable_query_count"]
+
+
+def test_holm_adjustment_matches_textbook_example():
+    from perturb_lm.modeling.phase3c_extensions import holm_adjust
+
+    p = np.array([0.01, 0.04, 0.03, np.nan, 0.005])
+    adjusted = holm_adjust(p)
+    # sorted: 0.005*4=0.02, 0.01*3=0.03, 0.03*2=0.06, 0.04*1=0.04 -> monotone 0.06
+    np.testing.assert_allclose(adjusted[[4, 0, 2, 1]], [0.02, 0.03, 0.06, 0.06])
+    assert np.isnan(adjusted[3])
+
+
+def test_bootstrap_p_value_is_small_for_clear_effects_and_large_for_none():
+    from perturb_lm.fastpath import api
+
+    rng = np.random.default_rng(0)
+    clear = api.bootstrap_interval(
+        rng.normal(0.5, 1, 200), n_draws=20_000, seed=1, backend="numpy", return_p_value=True
+    )
+    null = api.bootstrap_interval(
+        rng.normal(0.0, 1, 200), n_draws=20_000, seed=1, backend="numpy", return_p_value=True
+    )
+    assert clear[3] < 0.001
+    assert null[3] > 0.05
+
+
+def test_paired_rows_carry_p_values_and_holm_columns():
+    profiles, features = _eight_plate_profiles(seed=11)
+    result = run_phase3c_extended_alignment(
+        profiles,
+        encoder=LinearSyntheticTextEncoder(seed=11),
+        feature_columns=features,
+        seed=11,
+        bootstrap_samples=200,
+        methods=["random", "train_treatment_centroid_morphology"],
+    )
+    paired = result["summary"][result["summary"]["comparison"] != "point_estimate"]
+    assert {"p_value_bootstrap", "p_value_holm"} <= set(paired.columns)
+    finite = paired.dropna(subset=["p_value_bootstrap", "p_value_holm"])
+    assert (finite["p_value_holm"] >= finite["p_value_bootstrap"] - 1e-12).all()

@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 _LIBRARY_NAME = {"win32": "perturb_fast.dll", "darwin": "libperturb_fast.dylib"}.get(
     sys.platform, "libperturb_fast.so"
 )
@@ -51,6 +51,13 @@ def _load() -> ctypes.CDLL | None:
             _int32_p, _int32_p, _int32_p, _int32_p, _int32_p, _int32_p,
             ctypes.c_int, ctypes.c_int32, ctypes.c_int,
             _int32_p, _double_p, _int32_p, _int32_p, _int32_p,
+        ]  # fmt: skip
+        library.pl_graded_scores.restype = ctypes.c_int
+        library.pl_graded_scores.argtypes = [
+            ctypes.c_int64, ctypes.c_int64, _double_p,
+            _int32_p, _int32_p, _int32_p, _int32_p, _int32_p, _int32_p,
+            ctypes.c_int, ctypes.c_int32, _int32_p, ctypes.c_double, ctypes.c_int32, ctypes.c_int,
+            _int32_p, _double_p, _double_p, _int32_p,
         ]  # fmt: skip
         library.pl_bootstrap_means.restype = ctypes.c_int
         library.pl_bootstrap_means.argtypes = [
@@ -119,6 +126,37 @@ def score_queries(
     )  # fmt: skip
     if status != 0:
         raise ValueError(f"pl_score_queries failed with status {status}")
+    return out
+
+
+def graded_scores(
+    scores, cand_label, cand_plate, cand_well, q_label, q_plate, q_well,
+    *, filter_mode: int, n_labels: int, label_gene, gene_gain: float, ndcg_k: int,
+    n_threads: int | None = None,
+) -> dict[str, np.ndarray]:  # fmt: skip
+    library = _load()
+    if library is None:
+        raise RuntimeError(_load_error)
+    scores = _f64(scores)
+    arrays = [_i32(a) for a in (cand_label, cand_plate, cand_well, q_label, q_plate, q_well)]
+    label_gene = _i32(label_gene)
+    n_queries, n_candidates = scores.shape
+    out = {
+        "n_rel": np.zeros(n_queries, dtype=np.int32),
+        "ndcg_k": np.zeros(n_queries, dtype=np.float64),
+        "ndcg": np.zeros(n_queries, dtype=np.float64),
+        "first_rel": np.zeros(n_queries, dtype=np.int32),
+    }
+    status = library.pl_graded_scores(
+        n_queries, n_candidates, _ptr(scores, _double_p),
+        *[_ptr(a, _int32_p) for a in arrays],
+        int(filter_mode), int(n_labels), _ptr(label_gene, _int32_p), float(gene_gain),
+        int(ndcg_k), int(n_threads or default_threads()),
+        _ptr(out["n_rel"], _int32_p), _ptr(out["ndcg_k"], _double_p),
+        _ptr(out["ndcg"], _double_p), _ptr(out["first_rel"], _int32_p),
+    )  # fmt: skip
+    if status != 0:
+        raise ValueError(f"pl_graded_scores failed with status {status}")
     return out
 
 

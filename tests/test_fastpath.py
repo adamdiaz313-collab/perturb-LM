@@ -113,3 +113,69 @@ def test_auto_backend_falls_back_to_numpy_without_library(monkeypatch, tmp_path)
 def test_stable_seed_is_deterministic_and_label_sensitive():
     assert api.stable_seed("a", "b") == api.stable_seed("a", "b")
     assert api.stable_seed("a", "b") != api.stable_seed("b", "a")
+
+
+def _brute_graded(queries, candidates, scores, labels, gene_of, retrieval_filter, gain, k):
+    rows = []
+    for q, query in queries.iterrows():
+        mask = np.ones(len(candidates), dtype=bool)
+        if retrieval_filter in {"exclude_same_plate", "exclude_same_plate_and_well"}:
+            mask &= candidates["plate"].to_numpy() != query["plate"]
+        if retrieval_filter in {"exclude_same_well", "exclude_same_plate_and_well"}:
+            mask &= candidates["well"].to_numpy() != query["well"]
+        best = {}
+        for label, score in zip(labels[mask], scores[q, mask], strict=True):
+            best[label] = max(score, best.get(label, -np.inf))  # dict keeps first-appearance order
+        ranked = sorted(best, key=best.get, reverse=True)  # stable, like the frozen scorer
+        target = query["target_label"]
+        tg = gene_of.get(target, "")
+
+        def gain_of(label, tg=tg, target=target):
+            if label == target:
+                return 1.0
+            return gain if tg and gene_of.get(label, "") == tg else 0.0
+
+        gains = np.array([gain_of(label) for label in ranked])
+        if not (gains > 0).any():
+            rows.append((0, np.nan, np.nan, 0))
+            continue
+        disc = 1 / np.log2(np.arange(len(gains)) + 2)
+        ideal = np.sort(gains[gains > 0])[::-1]
+        ndcg = np.sum(gains * disc) / np.sum(ideal * disc[: len(ideal)])
+        ndcg_k = np.sum((gains * disc)[:k]) / np.sum((ideal * disc[: len(ideal)])[:k])
+        rows.append((int((gains > 0).sum()), ndcg, ndcg_k, int(np.flatnonzero(gains > 0)[0]) + 1))
+    return rows
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("retrieval_filter", FILTERS)
+@pytest.mark.parametrize("tied", [False, True])
+def test_graded_metrics_match_brute_force(backend, retrieval_filter, tied):
+    queries, candidates, scores, labels = _problem(seed=7 + len(retrieval_filter), tied=tied)
+    gene_of = {f"t{i}": f"g{i % 4}" for i in range(12) if i != 11}  # t11 has no gene
+    frame = api.graded_profile_metrics(
+        queries, candidates, scores, candidate_labels=labels, label_to_gene=gene_of,
+        retrieval_filter=retrieval_filter, gene_gain=0.5, ndcg_k=5, top_k=[1, 3],
+        backend=backend,
+    )  # fmt: skip
+    expected = _brute_graded(queries, candidates, scores, labels, gene_of, retrieval_filter, 0.5, 5)
+    n_rel, ndcg, ndcg_k, first = (np.array(column) for column in zip(*expected, strict=True))
+    np.testing.assert_array_equal(frame["n_relevant_treatments"].to_numpy(), n_rel)
+    np.testing.assert_allclose(frame["ndcg"].to_numpy(), ndcg, rtol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(frame["ndcg_at_5"].to_numpy(), ndcg_k, rtol=1e-12, equal_nan=True)
+    hit3 = np.where(n_rel > 0, ((first > 0) & (first <= 3)).astype(float), np.nan)
+    np.testing.assert_array_equal(frame["gene_hit_at_3"].to_numpy(), hit3)
+
+
+def test_graded_with_zero_gene_gain_reduces_to_exact_relevance():
+    queries, candidates, scores, labels = _problem(seed=3)
+    gene_of = {f"t{i}": "same-gene" for i in range(12)}
+    graded = api.graded_profile_metrics(
+        queries, candidates, scores, candidate_labels=labels, label_to_gene=gene_of,
+        retrieval_filter="none", gene_gain=0.0, top_k=[1], backend="numpy",
+    )  # fmt: skip
+    exact = api.score_profile_queries_fast(
+        queries, candidates, scores, candidate_labels=labels, label_column="treatment",
+        top_k=[1], mode="m", retrieval_filter="none", backend="numpy",
+    )  # fmt: skip
+    np.testing.assert_array_equal(graded["gene_hit_at_1"].to_numpy(), exact["hit_at_1"].to_numpy())

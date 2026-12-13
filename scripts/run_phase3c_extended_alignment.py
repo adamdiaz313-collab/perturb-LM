@@ -117,6 +117,19 @@ def main() -> None:
         "--bootstrap-unit", choices=["query", "treatment_cluster"], default="query"
     )
     parser.add_argument("--threads", type=int, default=None)
+    parser.add_argument(
+        "--tune",
+        action="store_true",
+        help="Nested grouped K-fold tuning inside the training partition.",
+    )
+    parser.add_argument("--tuning-folds", type=int, default=3)
+    parser.add_argument(
+        "--gene-gain",
+        type=float,
+        default=0.5,
+        help="Graded relevance of another treatment of the same gene (target = 1).",
+    )
+    parser.add_argument("--ndcg-k", type=int, default=10)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--bootstrap-samples", type=int, default=DEFAULT_BOOTSTRAP_SAMPLES)
     parser.add_argument("--batch-size", type=int, default=16)
@@ -177,6 +190,10 @@ def main() -> None:
         bootstrap_backend=args.bootstrap_backend,
         bootstrap_unit=args.bootstrap_unit,
         n_threads=args.threads,
+        tune=args.tune,
+        tuning_folds=args.tuning_folds,
+        gene_gain=args.gene_gain,
+        ndcg_k=args.ndcg_k,
     )
     result["warnings"] = [*warnings, *result.get("warnings", [])]
     write_phase3c_extended_summary(result, args.out)

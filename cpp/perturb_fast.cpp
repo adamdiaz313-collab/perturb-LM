@@ -1,11 +1,13 @@
 // perturb_fast.cpp — optional native kernels for Perturb-LM.
 //
-// Two kernels, each with a NumPy twin in src/perturb_lm/fastpath/reference.py:
+// Three kernels, each with a NumPy twin in src/perturb_lm/fastpath/reference.py:
 //
 //   1. pl_score_queries: the per-query retrieval scoring loop of
 //      perturb_lm.modeling.phase3c.score_profile_queries (candidate filter,
 //      max-aggregation to treatments, average precision, stable rank).
-//   2. pl_bootstrap_means / pl_cluster_bootstrap_means: bootstrap resampled
+//   2. pl_graded_scores: graded relevance (same treatment = 1, same gene =
+//      gene_gain) with nDCG and first-relevant position.
+//   3. pl_bootstrap_means / pl_cluster_bootstrap_means: bootstrap resampled
 //      means, i.i.d. over queries or over whole treatment clusters.
 //
 // Plain C ABI so Python can load it with the standard-library ctypes module;
@@ -21,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <thread>
 #include <vector>
@@ -221,6 +224,103 @@ int pl_cluster_bootstrap_means(std::int64_t n, const double* values, const std::
     return 0;
 }
 
-int pl_abi_version() { return 1; }
+// Graded relevance over treatments for Q queries.
+//
+// Relevance of treatment a for query q:
+//   1          if a is the target treatment,
+//   gene_gain  if a shares a gene with the target (label_gene[a] == label_gene[target] >= 0),
+//   0          otherwise.
+// Treatments are ranked by aggregated (max) score, descending, ties broken by first
+// appearance among the filtered candidates (the frozen scorer's stable order).
+//
+// Outputs per query:
+// out_n_rel     number of candidate treatments with relevance > 0
+// out_ndcg_k    nDCG at cut-off ndcg_k with linear gains (NaN when out_n_rel == 0)
+// out_ndcg      nDCG over the full ranking (NaN when out_n_rel == 0)
+// out_first_rel 1-based position of the first relevant treatment (0 if none)
+int pl_graded_scores(std::int64_t n_queries, std::int64_t n_candidates, const double* scores,
+                     const std::int32_t* cand_label, const std::int32_t* cand_plate,
+                     const std::int32_t* cand_well, const std::int32_t* q_label,
+                     const std::int32_t* q_plate, const std::int32_t* q_well, int filter_mode,
+                     std::int32_t n_labels, const std::int32_t* label_gene, double gene_gain,
+                     std::int32_t ndcg_k, int n_threads, std::int32_t* out_n_rel,
+                     double* out_ndcg_k, double* out_ndcg, std::int32_t* out_first_rel) {
+    if (n_queries < 0 || n_candidates < 0 || n_labels < 0 || ndcg_k < 1) return 1;
+    const bool skip_plate = (filter_mode & 1) != 0;
+    const bool skip_well = (filter_mode & 2) != 0;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double neg_inf = -std::numeric_limits<double>::infinity();
+
+    parallel_for(n_queries, n_threads, [&](std::int64_t begin, std::int64_t end) {
+        std::vector<double> best(n_labels, neg_inf);
+        std::vector<std::int64_t> first(n_labels, -1);
+        std::vector<std::int32_t> touched;
+        std::vector<double> gains;
+        touched.reserve(n_labels);
+        gains.reserve(n_labels);
+        for (std::int64_t q = begin; q < end; ++q) {
+            const double* row = scores + q * n_candidates;
+            std::int64_t order = 0;
+            for (std::int64_t c = 0; c < n_candidates; ++c) {
+                if (skip_plate && cand_plate[c] == q_plate[q]) continue;
+                if (skip_well && cand_well[c] == q_well[q]) continue;
+                const std::int32_t label = cand_label[c];
+                if (first[label] < 0) {
+                    first[label] = order++;
+                    touched.push_back(label);
+                }
+                if (row[c] > best[label]) best[label] = row[c];
+            }
+            const std::int32_t target = q_label[q];
+            const std::int32_t target_gene = label_gene[target];
+            auto gain_of = [&](std::int32_t label) -> double {
+                if (label == target) return 1.0;
+                if (target_gene >= 0 && label_gene[label] == target_gene) return gene_gain;
+                return 0.0;
+            };
+            std::stable_sort(touched.begin(), touched.end(), [&](std::int32_t a, std::int32_t b) {
+                if (best[a] != best[b]) return best[a] > best[b];
+                return first[a] < first[b];
+            });
+            double dcg_k = 0.0, dcg = 0.0;
+            std::int32_t n_rel = 0, first_rel = 0;
+            gains.clear();
+            for (std::size_t pos = 0; pos < touched.size(); ++pos) {
+                const double g = gain_of(touched[pos]);
+                if (g <= 0.0) continue;
+                ++n_rel;
+                gains.push_back(g);
+                const double discount = 1.0 / std::log2(static_cast<double>(pos) + 2.0);
+                dcg += g * discount;
+                if (static_cast<std::int64_t>(pos) < ndcg_k) dcg_k += g * discount;
+                if (first_rel == 0) first_rel = static_cast<std::int32_t>(pos + 1);
+            }
+            out_n_rel[q] = n_rel;
+            out_first_rel[q] = first_rel;
+            if (n_rel == 0) {
+                out_ndcg_k[q] = nan;
+                out_ndcg[q] = nan;
+            } else {
+                std::sort(gains.begin(), gains.end(), std::greater<double>());
+                double ideal_k = 0.0, ideal = 0.0;
+                for (std::size_t pos = 0; pos < gains.size(); ++pos) {
+                    const double discount = 1.0 / std::log2(static_cast<double>(pos) + 2.0);
+                    ideal += gains[pos] * discount;
+                    if (static_cast<std::int64_t>(pos) < ndcg_k) ideal_k += gains[pos] * discount;
+                }
+                out_ndcg_k[q] = dcg_k / ideal_k;
+                out_ndcg[q] = dcg / ideal;
+            }
+            for (const std::int32_t label : touched) {
+                best[label] = neg_inf;
+                first[label] = -1;
+            }
+            touched.clear();
+        }
+    });
+    return 0;
+}
+
+int pl_abi_version() { return 2; }
 
 }  // extern "C"
