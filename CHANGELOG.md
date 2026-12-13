@@ -11,6 +11,22 @@
 
 
 
+## 2026-12 — proposed, synthetic tests only
+
+- New extended strict runner (`modeling/phase3c_extensions.py`,
+  `scripts/run_phase3c_extended_alignment.py`). Frozen Benchmark V2 files are unchanged,
+  and the historical modes are tested to give identical per-query results.
+- Morphology-only reference modes: treatment centroid and permitted-text centroid.
+- Bayesian Normal-Inverse-Wishart projection with marginal-likelihood tightness
+  (`modeling/bayesian_projection.py`); the fixed `alpha=1.0` ridge mode is unchanged.
+- PLS, CCA, contrastive, and reduced-rank gradient-boosted projections under the strict rules.
+- `held_out_gene` split.
+- 200,000-draw bootstrap by default, optional treatment-cluster resampling.
+- Optional C++ scoring and bootstrap kernels with NumPy twins (`cpp/`, `fastpath/`).
+- No CPJUMP1 results yet. See [strict-path extensions](docs/STRICT_PATH_EXTENSIONS_2026-12.md),
+  [follow-up proposals](docs/FOLLOW_UP_PROPOSALS_2026-12.md), and
+  `docs/tex/strict_path_extensions.tex`.
+
 ## 2026-09-12
 
 - Completed strict M0 MedCPT, BioLORD-2023, and CellCLIP comparator runs.
