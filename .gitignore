@@ -39,3 +39,7 @@ apps/web/.env*.local
 
 # Locally compiled optional C++ kernels
 src/perturb_lm/fastpath/_native/
+
+# Generated figures (see plots/README.md)
+plots/**/*.svg
+plots/**/*.json

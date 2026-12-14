@@ -147,6 +147,8 @@ class ConjugateNIWProjection:
             "text_dimension": int(n_text),
             "morphology_dimension": int(n_morph),
             "prior_degrees_of_freedom": int(self.prior_dof_),
+            "lambda_grid": [float(v) for v in grid],
+            "log_evidence": [float(v) if np.isfinite(v) else None for v in log_evidence],
             "lambda_grid_min": float(grid.min()),
             "lambda_grid_max": float(grid.max()),
             "warnings": warnings,

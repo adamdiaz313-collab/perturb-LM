@@ -70,6 +70,9 @@ class MatrixConfig:
     threads: int | None = None
     scoring_backend: str = "auto"
     bootstrap_backend: str = "auto"
+    tracking: dict[str, Any] | None = None
+    report: bool = True
+    watermark: str | None = None
     version: str = MATRIX_CONFIG_VERSION
 
     @classmethod
@@ -254,8 +257,21 @@ def run_matrix(
     device: str = "auto",
     resume: bool = True,
     log=print,
+    encoder_factory=None,
+    data_manifest: dict[str, Any] | None = None,
+    report_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run every cell of the matrix, then aggregate across seeds."""
+    """Run every cell of the matrix, aggregate across seeds, then run the report stage.
+
+    Stages: (1) cells, each tracked as one experiment run; (2) seed aggregation;
+    (3) validation report (plots + HTML) when ``config.report`` is true.
+    ``encoder_factory(spec, seed) -> (encoder, identity)`` overrides ``build_encoder``
+    (used by the synthetic demo). ``data_manifest`` is the content-hash manifest of
+    the input files; it is written next to the outputs and its hash tags every run.
+    """
+
+    from perturb_lm.ops.tracking import make_tracker
+    from perturb_lm.ops.versioning import directory_manifest, environment_fingerprint
 
     out = Path(out_dir)
     _validate_ignored_output_path(out)
@@ -263,6 +279,23 @@ def run_matrix(
     (out / "matrix_config.json").write_text(
         json.dumps(config.__dict__, indent=2, sort_keys=True, default=str) + "\n"
     )
+    environment = environment_fingerprint()
+    (out / "environment.json").write_text(json.dumps(environment, indent=2, sort_keys=True) + "\n")
+    if data_manifest is not None:
+        (out / "data_manifest.json").write_text(json.dumps(data_manifest, indent=2) + "\n")
+    model_manifests = {}
+    for spec in config.encoders:
+        if spec.get("model_path") and Path(spec["model_path"]).is_dir():
+            manifest = directory_manifest(spec["model_path"])
+            model_manifests[spec["name"]] = {k: v for k, v in manifest.items() if k != "entries"}
+    (out / "model_manifests.json").write_text(json.dumps(model_manifests, indent=2) + "\n")
+    tracker = make_tracker(config.tracking)
+    base_tags = {
+        "git_commit": str(environment.get("git_commit")),
+        "lockfiles": json.dumps(environment.get("lockfiles", {}), sort_keys=True)[:250],
+        "data_manifest_sha256": str((data_manifest or {}).get("aggregate_sha256")),
+        "config_version": config.version,
+    }
     summaries = []
     encoders: dict[str, CachedTextEncoder] = {}
     for encoder_spec, split, seed in config.cells():
@@ -276,9 +309,12 @@ def run_matrix(
         log(f"[run ] {name} {split} seed={seed}")
         cache_key = name if name != "fake" else f"fake-{seed}"
         if cache_key not in encoders:
-            encoder, identity = build_encoder(
-                encoder_spec, seed=seed, batch_size=batch_size, device=device
+            factory = encoder_factory or (
+                lambda spec, seed: build_encoder(
+                    spec, seed=seed, batch_size=batch_size, device=device
+                )
             )
+            encoder, identity = factory(encoder_spec, seed)
             encoders[cache_key] = CachedTextEncoder(encoder, embedding_cache_dir, identity)
         result = run_phase3c_extended_alignment(
             profiles,
@@ -331,6 +367,9 @@ def run_matrix(
         (cell / "fit_metadata.json").write_text(
             json.dumps(result["alignment_fit_metadata"], indent=2, sort_keys=True, default=str)
         )
+        result["per_query"].to_csv(cell / "per_query.csv.gz", index=False)
+        result["query_metadata"].to_csv(cell / "query_metadata.csv.gz", index=False)
+        _track_cell(tracker, base_tags, name, split, seed, config, result, cell, model_manifests)
         done.write_text("complete\n")
         summaries.append(cell_summary)
     if not summaries:
@@ -340,9 +379,56 @@ def run_matrix(
     aggregated = aggregate_across_seeds(combined)
     aggregated.to_csv(out / "matrix_aggregated_summary.csv", index=False)
     (out / "matrix_report.md").write_text(render_report(aggregated, config))
+    if config.report:
+        from perturb_lm.ops.report import run_report_stage
+
+        report_path = run_report_stage(
+            out, config=config, watermark=config.watermark, log=log, **(report_kwargs or {})
+        )
+        log(f"Validation report: {report_path}")
     cache_stats = {key: {"hits": enc.hits, "misses": enc.misses} for key, enc in encoders.items()}
     log(f"Embedding cache: {cache_stats}")
     return {"cells": combined, "aggregated": aggregated}
+
+
+def _track_cell(tracker, base_tags, name, split, seed, config, result, cell, model_manifests):
+    """Log one cell as one tracked run: params, headline metrics, tags, artifacts."""
+
+    tracker.start_run(
+        f"{name}/{split}/seed_{seed}",
+        tags={**base_tags, "encoder": name, "split": split, "seed": str(seed)},
+    )
+    selections = {
+        mode: (meta.get("tuning") or {}).get("selected") or meta.get("params", {})
+        for mode, meta in result["alignment_fit_metadata"].items()
+        if isinstance(meta, dict)
+    }
+    tracker.log_params(
+        {
+            "encoder": name,
+            "split": split,
+            "seed": seed,
+            "retrieval_filter": config.retrieval_filter,
+            "bootstrap_samples": config.bootstrap_samples,
+            "tune": config.tune,
+            "gene_gain": config.gene_gain,
+            "selected": selections,
+            "model_manifest_sha256": model_manifests.get(name, {}).get("aggregate_sha256"),
+        }
+    )
+    point = result["summary"][result["summary"]["comparison"] == "point_estimate"]
+    metrics = {"query_coverage": result["query_coverage"],
+               "graded_query_coverage": result["graded_query_coverage"]}  # fmt: skip
+    for _, row in point[point["metric"].isin(HEADLINE_METRICS)].iterrows():
+        metrics[f"{row['mode']}.{row['metric']}"] = row["estimate"]
+    tracker.log_metrics(metrics)
+    for artifact in (
+        "summary_all_units.csv",
+        "fit_metadata.json",
+        "phase3c_extensions_manifest.json",
+    ):
+        tracker.log_artifact(cell / artifact)
+    tracker.end_run("FINISHED")
 
 
 def aggregate_across_seeds(cells: pd.DataFrame) -> pd.DataFrame:

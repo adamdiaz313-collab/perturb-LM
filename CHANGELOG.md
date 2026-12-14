@@ -11,6 +11,22 @@
 
 
 
+## 2026-12 (production round) — proposed, synthetic tests only
+
+- Production direction agreed: validation toolkit and public benchmark lead; search is gated
+  ([production direction](docs/PRODUCTION_DIRECTION.md)).
+- Experiment tracking (local JSON or MLflow), data/model content-hash manifests, environment
+  fingerprints, plate drift monitoring (`src/perturb_lm/ops/`).
+- Validation report stage at the end of every matrix run (HTML with provenance, results,
+  comparisons, checklist, sign-off) and a nine-figure catalog (`src/perturb_lm/viz/`, `plots/`).
+- Search product prototype: index builder, audited search engine, FastAPI service, Streamlit
+  query explorer (`src/perturb_lm/search/`, `scripts/serve_search.py`, `prototype/query_explorer.py`).
+- Hashed dependency locks (`requirements/lock/`), Docker/Apptainer images (`docker/`).
+- CI workflow `extensions.yml`: Python 3.10-3.12 x NumPy/C++ backends, sanitizers, native builds,
+  lock freshness, nightly synthetic pipeline with golden regression, container builds.
+- Synthetic CPJUMP1-shaped demo world (`src/perturb_lm/demo.py`, `scripts/run_demo_pipeline.py`).
+- See [operations guide](docs/OPERATIONS.md) and [visualization guide](docs/VISUALIZATION_GUIDE.md).
+
 ## 2026-12 — proposed, synthetic tests only
 
 - New extended strict runner (`modeling/phase3c_extensions.py`,

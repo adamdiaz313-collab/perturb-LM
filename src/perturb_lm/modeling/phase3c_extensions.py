@@ -451,6 +451,20 @@ def run_phase3c_extended_alignment(
         },
         "alignment_fit_metadata": fit_metadata,
         "query_treatment": query_treatment,
+        "query_metadata": pd.DataFrame(
+            {
+                "query_id": test_queries["query_id"].to_numpy(),
+                "target_label": test_queries["target_label"].astype(str).to_numpy(),
+                "gene": [label_to_gene.get(str(t), "") for t in test_queries["target_label"]],
+                "pert_type": (
+                    test["Metadata_pert_type"].astype(str).to_numpy()
+                    if "Metadata_pert_type" in test
+                    else ""
+                ),
+                "plate": test_queries["plate"].astype(str).to_numpy(),
+                "well": test_queries["well"].astype(str).to_numpy(),
+            }
+        ),
         "computation": {
             "scoring_backend": (
                 "frozen"

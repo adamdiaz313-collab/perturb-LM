@@ -54,6 +54,11 @@ centroid modes are skipped under this split, which is expected.
 - Paired comparisons carry bootstrap p-values and Holm-adjusted p-values per
   (reference, metric) family. The run matrix combines seeds with Rubin's rules.
 
+## Operations, product, and figures
+
+See `docs/OPERATIONS.md`, `docs/PRODUCTION_DIRECTION.md`, and
+`docs/VISUALIZATION_GUIDE.md`.
+
 ## Real run on Biowulf
 
 See section "Step-by-step: a real run on Biowulf" in

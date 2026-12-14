@@ -8,6 +8,16 @@
 \usepackage{array}
 \usepackage{enumitem}
 \usepackage{xurl}
+\usepackage{graphicx}
+\usepackage{float}
+\graphicspath{{../../plots/}}
+% Include a generated figure if present (figures are regenerated, not committed).
+\newcommand{\plotfig}[3]{%
+  \begin{figure}[H]\centering
+  \IfFileExists{../../plots/#1}{\includegraphics[width=#2\textwidth]{#1}}%
+  {\fbox{\parbox{0.8\textwidth}{\centering\small Figure not generated yet. Run
+  \texttt{python scripts/run\_demo\_pipeline.py --plots-dir plots}.}}}
+  \caption{#3}\end{figure}}
 \usepackage[hidelinks]{hyperref}
 \newcommand{\fpath}[1]{{\ttfamily\path{#1}}}
 
@@ -55,7 +65,11 @@ nDCG, so near-misses on the right gene earn partial credit; (ix)~a full
 uncertainty statement combining bootstrap, cluster, seed, and multiplicity
 adjustments; and (x)~a run matrix with preflight checks, embedding caching,
 and a Slurm script, so that a real Biowulf run needs only data access and one
-job submission. Section~\ref{sec:runbook} is the step-by-step guide. No result
+job submission. Section~\ref{sec:runbook} is the step-by-step guide. Part~II
+records the agreed product direction and the production layer (tracking, versioning,
+locks, containers, CI, validation reports, a search prototype, figures, and an
+interactive explorer). Section~\ref{sec:record} summarizes every round of work and
+Section~\ref{sec:next} lists the next steps. No result
 in this note comes from the CPJUMP1 data. All numbers must be produced on the
 frozen 1{,}079/180 strict contract before anything is reported.
 \end{abstract}
@@ -1167,8 +1181,461 @@ held-out-gene, which are skipped by design.
 Only after these checks do the numbers enter the README or changelog, following
 \fpath{docs/CLAIMS_LADDER.md}.
 
+
 %======================================================================
-\section{What is and is not claimed}
+\part*{Part II: From research code to a product}
+\addcontentsline{toc}{part}{Part II: From research code to a product}
+%======================================================================
+
+The sections below were added in the final round. They record the agreed product
+direction, explain the operational vocabulary, describe each production component and
+the mathematics behind the new pieces (content hashing, drift statistics, search
+scoring, the Mantel test), catalog the new figures, and end with a summary of
+everything added. Figures here come from the \emph{synthetic demo} and carry a red
+watermark; they show what the real run will produce, not results.
+
+%======================================================================
+\section{Production direction (agreed)}\label{sec:direction}
+%======================================================================
+
+\begin{center}\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{0.2\textwidth}>{\raggedright\arraybackslash}p{0.38\textwidth}>{\raggedright\arraybackslash}p{0.32\textwidth}}
+\toprule
+Track & What it is & Status \\
+\midrule
+A. Validation toolkit (lead) & Leakage audits, champion/challenger runs, uncertainty, automatic validation reports for biology ML retrieval & Pipeline, tracking, versioning, and report stage built \\
+B. Public benchmark (lead) & External teams submit encoders or bridges; the strict protocol scores them & Protocol and reports built; submission format and hosted scoring still needed \\
+C. Natural-language search (gated) & Search a company's own Cell Painting screens with descriptions & Prototype built (index, audited engine, API, explorer); launch depends on the gate below \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Why A and B lead.} Their value does not depend on any language model
+winning. The current evidence (TF-IDF ahead of every frozen encoder) supports them
+today. Track A applies the model-risk-management discipline used for financial models
+(challenger models, independent validation, documented sign-off) to biology ML.
+
+\paragraph{Decision gate for C.} Under \code{held\_out\_gene} with real biological
+descriptions, at least one bridge must (i) beat the random, shuffled-label, and
+unaligned-encoder references with Rubin-combined 95\% intervals above zero, and
+(ii) beat TF-IDF computed on the same description text, with Holm-adjusted
+$p<0.05$ in a majority of seeds. Otherwise C remains a prototype whose engine serves
+as the inference harness for B.
+
+\paragraph{Prerequisites.} (1) A written agreement between the repository owner and
+contributors on ownership, licensing, and contributions; the repository has no
+license today. (2) The first real CPJUMP1 run, checked and signed off. (3) Data-use
+terms for any non-public screen data. The phased roadmap is in
+\fpath{docs/PRODUCTION_DIRECTION.md}.
+
+%======================================================================
+\section{Key concepts in plain language}\label{sec:concepts}
+%======================================================================
+
+\begin{description}[leftmargin=0pt,style=nextline]
+\item[Slurm] The job scheduler on Biowulf and most clusters. A cluster is thousands of
+shared machines, so jobs are not run directly. An \code{.sbatch} script states the
+resources needed (GPUs, CPUs, memory, time) and the commands. \code{sbatch} submits
+it, Slurm queues it and runs it on a free machine, \code{squeue} lists jobs, and
+\code{scancel} stops one.
+\item[Dependency locking] \fpath{pyproject.toml} states ranges such as
+``numpy $\ge$ 1.26''. A lock file records the exact version of every package,
+including indirect ones, with a SHA-256 hash of each download. Installing with
+\code{--require-hashes} from the lock rebuilds the identical environment on any
+machine and refuses tampered packages.
+\item[Container] An image holding an operating system, Python, the locked packages, the
+compiled kernels, and the code. Docker builds it; Apptainer runs it on Biowulf, where
+Docker is not available.
+\item[Continuous integration (CI)] GitHub runs the checks on every push and pull request,
+and nightly, and blocks changes that break them.
+\item[Experiment tracking] Every run records its parameters, metrics, artifacts, and the
+versions of code, data, and environment in one searchable place.
+\item[Data and model versioning] A dataset or model snapshot is identified by the hash
+of its contents, so ``the data'' means one exact set of bytes.
+\end{description}
+
+%======================================================================
+\section{How the pipeline was productionalized}\label{sec:productionalized}
+%======================================================================
+
+\subsection{The run lifecycle}
+
+\begin{center}\small
+\begin{tabular}{cl}
+\toprule
+Stage & What happens (and what is recorded) \\
+\midrule
+0 & Preflight: environment, data population, model snapshots, output path \\
+1 & Versioning: data manifest, model manifests, environment fingerprint (incl.\ lock hashes) \\
+2 & Cells: encoder $\times$ split $\times$ seed, each tuned, scored, bootstrapped; one tracked run per cell \\
+3 & Aggregation: seeds combined with Rubin's rules; Holm counts \\
+4 & Report: figure catalog and \fpath{validation_report.html} with checklist and sign-off \\
+5 & (Product) Search index built from the same preprocessing and bridge \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Experiment tracking}
+\fpath{src/perturb_lm/ops/tracking.py} offers three back ends behind one interface:
+\code{none}; \code{local} (plain JSON under \fpath{root/<experiment>/runs/<id>/} plus
+an append-only \fpath{index.jsonl}; no dependencies); and \code{mlflow} (the same
+calls sent to MLflow; use a database URI such as \code{sqlite:///mlflow.db} or a
+tracking server). Each cell logs:
+\begin{itemize}[leftmargin=*]
+\item parameters: encoder, split, seed, filter, bootstrap, tuning flag, gene gain, and
+the selected configuration of every bridge;
+\item metrics: headline point estimates for every mode and both coverages;
+\item tags: git commit, lock-file hashes, data-manifest hash, configuration version;
+\item artifacts: the cell summary, the fit metadata, and the extension manifest.
+\end{itemize}
+\code{load\_runs()} turns the local index into a table, one row per run, for comparison.
+
+\subsection{Data and model versioning}
+For files $f_1,\dots,f_N$ sorted by path, with relative path $\pi_i$, size $b_i$
+in bytes, and content hash $h_i=\mathrm{SHA256}(f_i)$, the manifest stores each
+$(\pi_i,h_i,b_i)$ and the aggregate
+\begin{equation}
+  H=\mathrm{SHA256}\big(\pi_1\,\|\,h_1\,\|\,b_1\ \texttt{\textbackslash n}\ \cdots\ \texttt{\textbackslash n}\ \pi_N\,\|\,h_N\,\|\,b_N\big),
+\end{equation}
+where $\|$ denotes joining with a tab. Changing any byte of any file, adding,
+removing, or renaming a file changes $H$. The same function versions the 12 CPJUMP1
+files and each model snapshot directory. \code{verify\_manifest()} re-hashes and lists
+missing or changed files. The environment fingerprint records the Python version,
+platform, versions of key packages, SHA-256 of every lock file, the git commit and
+whether the tree was dirty, and the hash of the compiled C++ library. DVC, or an S3
+bucket holding the manifests, serves as the archive.
+
+\subsection{Dependency locking and containers}
+Five lock files in \fpath{requirements/lock/} cover the install profiles: \code{core},
+\code{dev}, \code{pipeline-cpu}, \code{pipeline-gpu} (adds PyTorch and Transformers),
+and \code{serve}. They are generated by \code{uv pip compile --universal
+--generate-hashes} for Python 3.11, and regenerated with
+\fpath{scripts/update_locks.sh}. \fpath{docker/Dockerfile} builds three targets from
+these locks: \code{pipeline-cpu}, \code{pipeline-gpu}, and \code{search}. The CPU
+image fails to build if the frozen benchmark files were altered.
+\fpath{docker/perturb-lm.def} turns the GPU image into an Apptainer image for Biowulf,
+run with \code{--nv} so it sees the GPU.
+
+\subsection{CI upgrades}
+\fpath{.github/workflows/extensions.yml} adds eight jobs:
+\begin{enumerate}[leftmargin=*]
+\item lint of all new modules;
+\item a lock-freshness check that regenerates the locks and fails on any difference;
+\item tests on Python 3.10, 3.11, and 3.12, each with the NumPy and the C++ backend;
+\item frozen-file checks;
+\item the C++ kernels under AddressSanitizer and UndefinedBehaviorSanitizer;
+\item native-library builds on Linux and macOS, uploaded as artifacts;
+\item a nightly synthetic end-to-end run, compared with a committed golden file by
+\fpath{scripts/check_golden.py} (tolerance $10^{-4}$), with the report and figures
+uploaded;
+\item container builds.
+\end{enumerate}
+The workflow has been written and syntax-checked but runs for the first time when the
+branch reaches GitHub.
+
+\subsection{Validation reports as a pipeline stage}
+When \code{"report": true} (the default), every matrix run ends by writing the figure
+catalog and a self-contained \fpath{validation_report.html} (figures embedded; print to
+PDF from a browser). Its sections are:
+\begin{enumerate}[leftmargin=*]
+\item scope;
+\item provenance: commit, environment, lock hashes, data and model manifests;
+\item results with Rubin-combined intervals and both coverages;
+\item paired comparisons with Holm counts;
+\item model-selection choices;
+\item every warning raised;
+\item figures;
+\item limitations;
+\item the pre-reporting checklist;
+\item a sign-off table (prepared by, independent reviewer, approved by).
+\end{enumerate}
+Synthetic runs carry a red banner.
+
+\subsection{Drift monitoring}
+For a new plate and a reference set of profiles, each feature $\ell$ gets
+\begin{equation}
+  \mathrm{SMD}_\ell=\frac{\bar y^{\text{new}}_\ell-\bar y^{\text{ref}}_\ell}{s^{\text{ref}}_\ell},\qquad
+  \mathrm{PSI}_\ell=\sum_{\beta=1}^{10}\big(p^{\text{new}}_{\ell\beta}-p^{\text{ref}}_{\ell\beta}\big)\ln\frac{p^{\text{new}}_{\ell\beta}}{p^{\text{ref}}_{\ell\beta}},
+\end{equation}
+where $\bar y_\ell$ and $s_\ell$ are means and the reference standard deviation, and
+$p_{\ell\beta}$ is the share of profiles in reference decile bin $\beta$ (floored at
+$10^{-6}$). A feature is flagged if $|\mathrm{SMD}_\ell|>0.5$ or
+$\mathrm{PSI}_\ell>0.25$. A plate is flagged if more than 10\% of its features are.
+These are conventions to calibrate on historical plates, not significance tests.
+
+%======================================================================
+\section{The search product}\label{sec:search}
+%======================================================================
+
+\paragraph{Index (offline).} From the indexed profiles: fit the preprocessing; compute
+each treatment's centroid $\bm c_t$ (Section~\ref{sec:centroid}); embed each
+profile's permitted text and fit the Bayesian bridge $\hat{\bm B}$ with its means
+$\bar{\bm x},\bar{\bm y}$ (Section~\ref{sec:niw}); store the identifier universe
+$\mathcal U$ (treatment, compound, SMILES, sequence, plate, and well identifiers of at
+least 4 characters). Everything is saved as NumPy arrays, CSV, and JSON. There are no
+pickles, so loading an index never executes code.
+
+\paragraph{Query (online).} For query text $q$:
+\begin{align}
+  \text{audit:}\quad & \text{refuse } q \text{ if } \exists\,u\in\mathcal U \text{ occurring in } q \text{ at word boundaries (case-folded)};\\
+  \text{predict:}\quad & \hat{\bm y}(q)=\big(\phi(q)-\bar{\bm x}\big)'\hat{\bm B}+\bar{\bm y};\\
+  \text{rank:}\quad & s_t(q)=\cosim\big(\hat{\bm y}(q),\bm c_t\big),\ \text{treatments sorted by } s_t(q).
+\end{align}
+The lexical mode ranks by TF-IDF cosine on permitted text, the benchmark reference.
+Morphology neighbours of treatment $t$ rank all $t'\neq t$ by $\cosim(\bm c_t,\bm c_{t'})$.
+The fingerprint of $t$ averages the entries of $\bm c_t$ within each compartment and
+feature-type group, for example \code{Cells\_AreaShape}.
+
+\paragraph{Safety and operations.}
+\begin{itemize}[leftmargin=*]
+\item The engine refuses to load if the encoder's identity differs from the index's.
+\item Queries are logged as SHA-256 hashes by default, with latency, refusals, and top results.
+\item The API (\code{GET /health}, \code{POST /search}, neighbours, fingerprint)
+requires \code{X-API-Key} when \code{PERTURB\_LM\_API\_KEY} is set, and answers HTTP
+422 for refused queries.
+\item The index holds $\mathcal U$, so it is private data.
+\end{itemize}
+Still needed for hosting: identity-provider authentication, per-tenant indexes, an
+approximate nearest-neighbour index beyond about $10^6$ treatments, rate limiting,
+deployment, dashboards, and on-call.
+
+\paragraph{On PySpark.} The CPJUMP1 tables are about 30\,MB, so Spark would add only
+overhead. Tables should be kept in Parquet. For single-cell JUMP data (terabytes), the
+order of preference is DuckDB or Polars, then Dask, then Spark only if a cluster is
+required.
+
+%======================================================================
+\section{Visualization catalog}\label{sec:viz}
+%======================================================================
+
+All figures are produced by \fpath{src/perturb_lm/viz/plots.py} into numbered
+subfolders of \fpath{plots/} (synthetic examples) or \fpath{<run>/plots/} (every real
+run), and are embedded in the validation report. The design rules are:
+\begin{itemize}[leftmargin=*]
+\item a fixed, colorblind-validated categorical order for bridges;
+\item gray shades for references;
+\item one axis per chart;
+\item sequential blue for magnitudes and diverging blue--red for similarities;
+\item a recessive grid, and a title that states the question.
+\end{itemize}
+
+\subsection*{1. Coverage vs.\ performance}
+Each point is (coverage, metric) for one mode, split, and seed: exact mAP against
+exact coverage, and nDCG@10 against graded coverage. It shows at a glance whether a
+method wins only on an easy, low-coverage test.
+\plotfig{01_coverage_performance_frontier/coverage_vs_performance.png}{1.0}{Coverage vs.\ performance (synthetic demo).}
+
+\subsection*{2. Do genes that read alike also look alike?}
+For $G$ genes let $\bm T_{gh}=\cosim(\bm e_g,\bm e_h)$ be text-embedding similarity
+and $\bm M_{gh}=\cosim(\bm m_g,\bm m_h)$ morphology-centroid similarity, where
+$\bm e_g$ is gene $g$'s text embedding and $\bm m_g$ its mean standardized
+morphology. The Mantel statistic is the Pearson correlation over the upper triangle,
+$r=\operatorname{corr}\big(\{\bm T_{gh}\}_{g<h},\{\bm M_{gh}\}_{g<h}\big)$. Its
+permutation p-value is $(1+\#\{\pi: r_\pi\ge r\})/(1+P)$, where $r_\pi$ recomputes
+$r$ after permuting the gene labels of $\bm T$ jointly by rows and columns, over $P$
+random permutations. A high $r$ means a text-to-morphology bridge is possible in
+principle. This is the most direct test of the project's premise.
+\plotfig{02_text_morphology_similarity/text_vs_morphology_similarity.png}{1.0}{Text vs.\ morphology similarity with Mantel test (synthetic demo).}
+
+\subsection*{3. Where does the right answer land?}
+With one relevant treatment, $\mathrm{AP}_q=1/\rho_q^{\text{pess}}$, where
+$\rho_q^{\text{pess}}$ is the target's rank counting ties pessimistically
+(Proposition~\ref{prop:ap}). The figure plots the empirical cumulative distribution
+of $\rho_q^{\text{pess}}=1/\mathrm{AP}_q$ on a log scale, one curve per mode.
+\plotfig{03_target_rank_distribution/target_rank_fake_held_out_plate_seed_0.png}{1.0}{Rank of the correct treatment, held-out plates, seed 0 (synthetic demo).}
+
+\subsection*{4. Paired differences with combined uncertainty}
+A forest plot of $\bar\Delta$ with Rubin-combined intervals
+(Section~\ref{sec:uncertainty}) against each reference. Diamonds mark differences that
+are Holm-significant in a majority of seeds. There is one panel per split; the
+centroid reference exists only under held-out plates.
+\plotfig{04_forest_paired_differences/paired_differences_vs_train_treatment_centroid_morphology.png}{0.7}{Paired differences vs.\ the treatment centroid (synthetic demo).}
+
+\subsection*{5. Which genes are recoverable?}
+Per-gene mean AP of the best bridge minus TF-IDF, sorted. It points biologists to
+the genes (and, with annotations, pathways) where morphology carries the signal.
+\plotfig{05_per_gene_waterfall/per_gene_fake_held_out_gene_seed_0.png}{1.0}{Per-gene differences, held-out genes (synthetic demo).}
+
+\subsection*{6. Plate maps}
+Per-query AP placed at its well on the $16\times24$ layout of each test plate.
+Stripes, edges, or corners reveal acquisition artefacts that averages hide.
+\plotfig{06_plate_map_heatmaps/plate_maps_fake_held_out_plate_seed_0.png}{1.0}{Plate maps, held-out plates (synthetic demo).}
+
+\subsection*{7. What is ranked first?}
+Mutually exclusive shares of each mode's top-1 treatment: correct, a same-gene
+sibling, same plate (must be zero under the strict filter), or unrelated.
+\plotfig{07_leakage_breakdown/top1_breakdown_fake_held_out_plate_seed_0.png}{0.85}{Top-1 breakdown, held-out plates (synthetic demo).}
+
+\subsection*{8. Model selection}
+The Bayesian evidence curve $\log p(\tilde{\bm Y}\mid\lambda)$ over the grid with
+$\hat\lambda$ marked, and one chart per tuned bridge showing the inner
+cross-validated objective $J(\vartheta)$ for every configuration.
+\plotfig{08_model_selection/bayesian_evidence_fake_held_out_plate_seed_0.png}{0.8}{Evidence curve, held-out plates (synthetic demo).}
+
+%======================================================================
+\section{Streamlit query explorer}\label{sec:explorer}
+%======================================================================
+
+\fpath{prototype/query_explorer.py} opens a search index (the synthetic demo index by
+default). A user types a description, chooses morphology or lexical ranking, and gets:
+\begin{itemize}[leftmargin=*]
+\item ranked treatments with scores;
+\item a chosen treatment's morphology fingerprint by compartment and feature type;
+\item its nearest morphology neighbours;
+\item the latest validation run's headline numbers, with the report available to download.
+\end{itemize}
+Leaky queries are refused with the reason. Run it with
+\code{streamlit run prototype/query\_explorer.py} after
+\code{python scripts/run\_demo\_pipeline.py}.
+\plotfig{09_query_explorer/query_explorer.png}{1.0}{The query explorer on the synthetic demo index.}
+
+%======================================================================
+\section{Summary of what was added in the final round}\label{sec:final-summary}
+%======================================================================
+
+{\small
+\begin{longtable}{>{\raggedright\arraybackslash}p{0.33\textwidth}>{\raggedright\arraybackslash}p{0.59\textwidth}}
+\toprule
+Addition & Files \\
+\midrule
+\endhead
+Experiment tracking (local, MLflow) & \fpath{src/perturb_lm/ops/tracking.py} \\ \addlinespace[2pt]
+Data/model versioning, environment fingerprint & \fpath{src/perturb_lm/ops/versioning.py} \\ \addlinespace[2pt]
+Drift monitoring & \fpath{src/perturb_lm/ops/drift.py} \\ \addlinespace[2pt]
+Validation report stage & \fpath{src/perturb_lm/ops/report.py}; hooked into \fpath{phase3c_matrix.py} \\ \addlinespace[2pt]
+Figure library and catalog & \fpath{src/perturb_lm/viz/plots.py}; \fpath{plots/} (9 subfolders) \\ \addlinespace[2pt]
+Synthetic CPJUMP1-shaped demo world & \fpath{src/perturb_lm/demo.py}; \fpath{scripts/run_demo_pipeline.py}; \fpath{configs/extensions/demo_synthetic.json}, \fpath{demo_ci.json} \\ \addlinespace[2pt]
+Search product & \fpath{src/perturb_lm/search/} (\fpath{index.py}, \fpath{engine.py}, \fpath{api.py}); \fpath{scripts/serve_search.py} \\ \addlinespace[2pt]
+Streamlit query explorer & \fpath{prototype/query_explorer.py} \\ \addlinespace[2pt]
+Dependency locks & \fpath{requirements/lock/*.txt}; \fpath{scripts/update_locks.sh} \\ \addlinespace[2pt]
+Containers & \fpath{docker/Dockerfile}, \fpath{docker/perturb-lm.def}, \fpath{docker/compose.search.yml}, \fpath{.dockerignore} \\ \addlinespace[2pt]
+CI upgrades & \fpath{.github/workflows/extensions.yml}; \fpath{scripts/check_golden.py}; \fpath{tests/golden/demo_ci_headline.csv} \\ \addlinespace[2pt]
+Optional extras & \fpath{pyproject.toml}: \code{viz}, \code{serve}, \code{tracking} \\ \addlinespace[2pt]
+Documentation & \fpath{docs/PRODUCTION_DIRECTION.md}, \fpath{docs/OPERATIONS.md}, \fpath{docs/VISUALIZATION_GUIDE.md}, this Part~II \\ \addlinespace[2pt]
+Tests & \fpath{tests/test_ops.py}, \fpath{tests/test_search.py}, \fpath{tests/test_viz_report.py} \\
+\bottomrule
+\end{longtable}}
+
+\paragraph{What has and has not been exercised.} Tracking (local and MLflow), versioning,
+drift, the report stage, all figures, the search engine and API, and the explorer
+ran end to end on synthetic data in a cloud workspace, and the test suite passes.
+Three things have not run yet and need a first pass:
+\begin{itemize}[leftmargin=*]
+\item the GitHub Actions workflow, which needs a push to GitHub;
+\item the container builds, which need Docker;
+\item anything on Biowulf or on the real CPJUMP1 files.
+\end{itemize}
+
+
+%======================================================================
+\section{Complete record of the work}\label{sec:record}
+%======================================================================
+
+The project moved through four rounds. Nothing in the checksum-frozen Benchmark~V2
+files changed in any of them.
+
+\paragraph{Starting point.} Before any of this work, the repository asked whether
+frozen biomedical language models retrieve Cell Painting morphology better than an
+identifier-stripped lexical control. On the strict held-out-plate test the answer was
+no: TF-IDF scored mAP $0.157$, projected BiomedBERT $0.033$, on 180 of 1{,}079
+evaluable queries. MedCPT, BioLORD-2023, and CellCLIP did not change the ranking.
+PLS, CCA, and a contrastive network were implemented but had never been run under the
+strict rules.
+
+{\small
+\begin{longtable}{>{\raggedright\arraybackslash}p{0.17\textwidth}>{\raggedright\arraybackslash}p{0.75\textwidth}}
+\toprule
+Round & What was done \\
+\midrule
+\endhead
+1. Review & Read the paper and code. Found that TF-IDF compares candidate \emph{metadata}, not morphology (Section~\ref{sec:tfidf}); that mAP here equals a pessimistic reciprocal rank (Proposition~\ref{prop:ap}); and that several planned methods were built but unused. \\ \addlinespace[2pt]
+2. Strict extensions & Treatment and text centroid references (Section~\ref{sec:centroid}); Bayesian Normal--Inverse-Wishart projection with marginal-likelihood tightness (Section~\ref{sec:niw}); PLS, CCA, contrastive, and gradient-boosted bridges (Sections~\ref{sec:plscca}--\ref{sec:gbm}); held-out-gene split (Section~\ref{sec:gene}); $200{,}000$-draw and treatment-cluster bootstrap (Section~\ref{sec:bootstrap}); C++ kernels with NumPy twins (Section~\ref{sec:cpp}); follow-up proposals. \\ \addlinespace[2pt]
+3. Run-ready & Nested grouped tuning (Section~\ref{sec:tuning}); graded relevance with nDCG (Section~\ref{sec:graded}); bootstrap p-values, Holm adjustment, Rubin's rules (Section~\ref{sec:uncertainty}); run matrix with preflight, embedding cache, resumable cells, and a Slurm script; Biowulf runbook (Section~\ref{sec:runbook}). \\ \addlinespace[2pt]
+4. Production & Agreed direction (Section~\ref{sec:direction}); experiment tracking, data/model versioning, environment fingerprints, drift monitoring, lock files, containers, CI upgrades, validation-report stage (Section~\ref{sec:productionalized}); search product prototype (Section~\ref{sec:search}); figure catalog (Section~\ref{sec:viz}); Streamlit explorer (Section~\ref{sec:explorer}); synthetic demo world; this documentation. \\
+\bottomrule
+\end{longtable}}
+
+\paragraph{Verification status.}
+\begin{itemize}[leftmargin=*]
+\item \emph{Verified here:} every new module has tests (91 new tests; the full
+suite passes apart from two installation-dependent tests that also fail on the
+untouched \code{main}).
+\item \emph{Exact equivalence:} the five historical modes give identical per-query
+results through the new runner; the C++ and NumPy kernels equal the frozen scorer
+exactly, ties included.
+\item \emph{Synthetic only:} the full pipeline ran end to end on synthetic data,
+including tracking, versioning, report, figures, search index, API, and explorer.
+\item \emph{Not yet run:} GitHub Actions, container builds, Biowulf, and the real
+CPJUMP1 files.
+\end{itemize}
+
+%======================================================================
+\section{Next steps for future development}\label{sec:next}
+%======================================================================
+
+\subsection*{Immediate (the next few weeks)}
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Merge.} Pull the branch from the bundle, open a pull request, and let the
+new CI run for the first time. Expect small fixes (runner images, the macOS compiler,
+the container build). Review priorities for the repository owner: the frozen-file
+safety, the extended runner's equivalence test, and the claims language.
+\item \textbf{Ownership and licensing.} A short written agreement on ownership,
+license, and contribution credit, before any product work is shared outside the team.
+\item \textbf{First real Biowulf run.} Stage data and snapshots, run preflight and the
+smoke run (TF-IDF must reproduce $0.157407$), submit the matrix, complete the
+report's checklist and sign-off. This produces the project's first answer on
+held-out genes and on the new bridges.
+\item \textbf{Write up the result, positive or negative.} A methods note built from
+this document and the validation report. A rigorous negative result is publishable and
+useful.
+\end{enumerate}
+
+\subsection*{Scientific (next one to three months)}
+\begin{enumerate}[leftmargin=*,resume]
+\item \textbf{Real biological descriptions.} Fill \code{M1\_BIOLOGICAL\_CONTEXT} from
+Gene Ontology, UniProt, and Reactome with provenance, strip identities, and evaluate
+under held-out genes with TF-IDF-on-descriptions as the lexical control. This decides
+the search-product gate.
+\item \textbf{Coverage by design.} Choose test plates so each test treatment appears on
+at least two of them; add leave-one-plate-out; report metric--coverage curves.
+\item \textbf{Two-way clustering and nulls.} Gene $\times$ plate cluster bootstrap and
+permutation nulls for mAP given the number of positives.
+\item \textbf{Second dataset.} RxRx1 or RxRx19a (loaders exist), or other JUMP batches,
+to test transfer across cell lines and laboratories; enable the held-out-batch split.
+\item \textbf{Richer relevance.} Pathway-level graded relevance from curated annotations;
+report sensitivity to the gene gain $\omega_g$.
+\item \textbf{Feature-specific shrinkage.} A non-conjugate hierarchical prior with
+per-feature tightness (Gibbs sampling), compared with the conjugate projection.
+\item \textbf{Single-cell distributions.} Wasserstein comparisons between wells' cell
+distributions instead of well means, using the C++ kernel pattern.
+\end{enumerate}
+
+\subsection*{Engineering (alongside)}
+\begin{enumerate}[leftmargin=*,resume]
+\item \textbf{Shared infrastructure.} An MLflow server with a database back end, a DVC or
+S3 remote for data manifests, and a container registry with tagged images per commit.
+\item \textbf{Workflow orchestration.} Port the matrix stages to Snakemake or Nextflow for
+per-stage caching and Slurm-native scheduling.
+\item \textbf{Packaging.} Ship the C++ kernel inside wheels (scikit-build-core or
+cibuildwheel) so users need no compiler; lock files for Python 3.10 and 3.12.
+\item \textbf{Faster scoring at scale.} Batch the scorer to avoid the full
+queries $\times$ candidates matrix; add approximate nearest-neighbour search for large
+indexes.
+\end{enumerate}
+
+\subsection*{Product (after the decision gate)}
+\begin{enumerate}[leftmargin=*,resume]
+\item \textbf{Benchmark track (B).} Submission format (encoder snapshot plus config),
+hosted scoring in containers, a leaderboard page in the existing Next.js app.
+\item \textbf{Validation toolkit track (A).} Package the report as a template for
+customer data; one pilot validation for a partner team.
+\item \textbf{Search track (C), only if the gate passes.} Identity-provider
+authentication, per-tenant indexes, scaled vector search, rate limiting, deployment,
+monitoring dashboards, and a pilot on one laboratory's own screen.
+\end{enumerate}
+
+%======================================================================
+\section{What is and is not claimed}\label{sec:claims}
 %======================================================================
 
 \begin{itemize}[leftmargin=*]
