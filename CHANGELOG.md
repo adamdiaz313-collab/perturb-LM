@@ -11,6 +11,44 @@
 
 
 
+## 2026-12 (production round) — proposed, synthetic tests only
+
+- Production direction agreed: validation toolkit and public benchmark lead; search is gated
+  ([production direction](docs/PRODUCTION_DIRECTION.md)).
+- Experiment tracking (local JSON or MLflow), data/model content-hash manifests, environment
+  fingerprints, plate drift monitoring (`src/perturb_lm/ops/`).
+- Validation report stage at the end of every matrix run (HTML with provenance, results,
+  comparisons, checklist, sign-off) and a nine-figure catalog (`src/perturb_lm/viz/`, `plots/`).
+- Search product prototype: index builder, audited search engine, FastAPI service, Streamlit
+  query explorer (`src/perturb_lm/search/`, `scripts/serve_search.py`, `prototype/query_explorer.py`).
+- Hashed dependency locks (`requirements/lock/`), Docker/Apptainer images (`docker/`).
+- CI workflow `extensions.yml`: Python 3.10-3.12 x NumPy/C++ backends, sanitizers, native builds,
+  lock freshness, nightly synthetic pipeline with golden regression, container builds.
+- Synthetic CPJUMP1-shaped demo world (`src/perturb_lm/demo.py`, `scripts/run_demo_pipeline.py`).
+- See [operations guide](docs/OPERATIONS.md) and [visualization guide](docs/VISUALIZATION_GUIDE.md).
+
+## 2026-12 — proposed, synthetic tests only
+
+- New extended strict runner (`modeling/phase3c_extensions.py`,
+  `scripts/run_phase3c_extended_alignment.py`). Frozen Benchmark V2 files are unchanged,
+  and the historical modes are tested to give identical per-query results.
+- Morphology-only reference modes: treatment centroid and permitted-text centroid.
+- Bayesian Normal-Inverse-Wishart projection with marginal-likelihood tightness
+  (`modeling/bayesian_projection.py`); the fixed `alpha=1.0` ridge mode is unchanged.
+- PLS, CCA, contrastive, and reduced-rank gradient-boosted projections under the strict rules.
+- `held_out_gene` split.
+- 200,000-draw bootstrap by default, optional treatment-cluster resampling.
+- Optional C++ scoring, graded-relevance, and bootstrap kernels with NumPy twins (`cpp/`, `fastpath/`).
+- Nested grouped hyperparameter tuning (`modeling/phase3c_tuning.py`).
+- Graded relevance (same gene = 0.5) with nDCG and gene-hit@k, reported next to exact metrics.
+- Bootstrap p-values with Holm adjustment; multi-seed aggregation with Rubin's rules.
+- Biowulf-ready run matrix: config, preflight, embedding cache, resumable cells, Slurm script
+  (`modeling/phase3c_matrix.py`, `scripts/run_phase3c_extensions_matrix.py`,
+  `configs/extensions/`, `slurm/extensions/`).
+- No CPJUMP1 results yet. See [strict-path extensions](docs/STRICT_PATH_EXTENSIONS_2026-12.md),
+  [follow-up proposals](docs/FOLLOW_UP_PROPOSALS_2026-12.md), and
+  `docs/tex/strict_path_extensions.tex`.
+
 ## 2026-09-12
 
 - Completed strict M0 MedCPT, BioLORD-2023, and CellCLIP comparator runs.

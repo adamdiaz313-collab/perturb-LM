@@ -37,6 +37,9 @@ prototype = [
 text = [
   "sentence-transformers>=3",
 ]
+viz = ["matplotlib>=3.8"]
+serve = ["fastapi>=0.110", "uvicorn>=0.29"]
+tracking = ["mlflow>=2.12"]
 phase3c = [
   "torch>=2.3,<2.15",
   "transformers>=4.44,<5",
@@ -64,3 +67,7 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+# HTML templates in the validation report keep long literal lines readable.
+"src/perturb_lm/ops/report.py" = ["E501"]
