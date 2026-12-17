@@ -41,7 +41,11 @@ def file_manifest(paths: list[Path | str], *, root: Path | str | None = None, ki
     base = Path(root) if root else None
     entries = []
     for path in sorted(Path(p) for p in paths):
-        relative = path.relative_to(base).as_posix() if base and path.is_relative_to(base) else path.name
+        relative = (
+            path.relative_to(base).as_posix()
+            if base and path.is_relative_to(base)
+            else path.name
+        )
         entries.append(
             {"path": relative, "sha256": sha256_file(path), "bytes": path.stat().st_size}
         )

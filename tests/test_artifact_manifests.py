@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 
 from perturb_lm.engineering.artifacts import build_artifact_manifest, write_artifact_manifest
 
@@ -61,3 +62,12 @@ def test_artifact_manifest_uses_none_for_missing_file_sizes(tmp_path) -> None:
     )
 
     assert manifest["output_file_sizes"][str(missing)] is None
+
+
+def test_artifact_manifest_default_timestamp_is_utc(tmp_path) -> None:
+    manifest = build_artifact_manifest(artifact_type="utc_timestamp", repo_root=tmp_path)
+    timestamp = manifest["created_at_utc"]
+    parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    assert timestamp.endswith("Z")
+    assert parsed.tzinfo == timezone.utc
+    assert parsed.microsecond == 0
