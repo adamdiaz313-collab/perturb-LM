@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 
 from perturb_lm.engineering.runtime import (
     PipelineRuntimeLogger,
@@ -109,3 +110,12 @@ def test_dashboard_safe_runtime_summary_excludes_paths_fields_and_identifiers() 
     assert "profile-1" not in text
     assert "data.csv" not in text
     assert '"warning_count": 1' in text
+
+
+def test_runtime_logger_utc_timestamp_is_timezone_aware() -> None:
+    logger = RuntimeLogger.start()
+    timestamp = logger.start_time_utc
+    parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    assert timestamp.endswith("Z")
+    assert parsed.tzinfo == timezone.utc
+    assert parsed.microsecond == 0
